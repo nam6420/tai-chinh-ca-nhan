@@ -18,6 +18,7 @@ from src.notifier import (
     send_telegram_message,
     split_telegram_message,
 )
+from src.telegram_templates import render_daily_brief_html
 
 
 class TestNotifier(unittest.TestCase):
@@ -127,6 +128,21 @@ class TestNotifier(unittest.TestCase):
 
                 self.assertEqual(os.environ["FOO"], "preset")
                 self.assertEqual(os.environ["BAZ"], "123")
+
+    def test_render_daily_brief_html_escapes_special_chars(self) -> None:
+        html_msg = render_daily_brief_html(
+            trade_date="2026-12-28",
+            regime="BULL",
+            cb_state="FULL_SIZE",
+            nav_a_vnd=51_250_000,
+            nav_b_vnd=51_800_000,
+            book_a_orders=["BUY FPT x100"],
+            book_b_orders=[],
+            highlights=["Lãi suất < 5% & ổn định"],
+        )
+        self.assertIn("&lt; 5% &amp; ổn định", html_msg)
+        self.assertLess(len(html_msg), TELEGRAM_HARD_LIMIT)
+        self.assertLessEqual(len(html_msg.splitlines()), 15)
 
 
 if __name__ == "__main__":
