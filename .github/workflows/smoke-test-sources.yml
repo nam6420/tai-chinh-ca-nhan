@@ -1,0 +1,197 @@
+name: Smoke Test Market Data Sources (VNDirect & CafeF)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check runner egress region (non-sensitive)
+        run: |
+          python3 - <<'PY'
+          import json, urllib.request
+          try:
+              req = urllib.request.Request(
+                  "https://ipinfo.io/json",
+                  headers={"User-Agent": "smoke-test/1.0"},
+              )
+              with urllib.request.urlopen(req, timeout=10) as r:
+                  info = json.loads(r.read().decode("utf-8", errors="replace"))
+              print(
+                  f"Runner egress: country={info.get('country')}, "
+                  f"region={info.get('region')}, city={info.get('city')}, "
+                  f"org={info.get('org')}"
+              )
+          except Exception as exc:
+              print(f"Could not query ipinfo.io: {exc}")
+          PY
+
+      - name: Probe VNDirect Finfo API and CafeF Events
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          TARGETS = [
+              {
+                  "name": "VNDirect stock_prices (FPT)",
+                  "url": "https://api-finfo.vndirect.com.vn/v4/stock_prices?sort=date:desc&size=3&q=code:FPT",
+                  "kind": "vndirect_json",
+                  "required": True,
+              },
+              {
+                  "name": "VNDirect vnmarket_prices (VNINDEX)",
+                  "url": "https://api-finfo.vndirect.com.vn/v4/vnmarket_prices?sort=date:desc&size=3&q=code:VNINDEX",
+                  "kind": "vndirect_json",
+                  "required": True,
+              },
+              {
+                  "name": "CafeF Events (FPT)",
+                  "url": "https://cafef.vn/du-lieu/Ajax/Events_RelatedNews_New.aspx?symbol=FPT&floorID=0&configID=0&PageIndex=1&PageSize=5&Type=2",
+                  "kind": "cafef_events_html",
+                  "required": True,
+              },
+              {
+                  "name": "CafeF PriceHistory (FPT)",
+                  "url": "https://cafef.vn/du-lieu/Ajax/PageNew/DataHistory/PriceHistory.ashx?Symbol=FPT&StartDate=&EndDate=&PageIndex=1&PageSize=3",
+                  "kind": "cafef_price_json",
+                  "required": False,
+              },
+          ]
+
+          HEADERS = {
+              "User-Agent": (
+                  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+              ),
+              "Accept": "application/json, text/html, */*",
+              "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+          }
+
+          WAF_MARKERS = (
+              "just a moment",
+              "cf-browser-verification",
+              "access denied",
+              "cloudflare",
+              "captcha",
+              "attention required",
+          )
+
+          results = []
+          any_required_failed = False
+
+          for target in TARGETS:
+              req = urllib.request.Request(target["url"], headers=HEADERS)
+              t0 = time.perf_counter()
+              status = None
+              body_bytes = b""
+              err_msg = ""
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      status = resp.status
+                      body_bytes = resp.read()
+              except urllib.error.HTTPError as exc:
+                  status = exc.code
+                  err_msg = f"HTTPError {exc.code}: {exc.reason}"
+                  try:
+                      body_bytes = exc.read()
+                  except Exception:
+                      body_bytes = b""
+              except Exception as exc:
+                  err_msg = f"{type(exc).__name__}: {exc}"
+
+              latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+              text = body_bytes.decode("utf-8", errors="replace")
+              lower_text = text.lower()
+              waf_hit = any(m in lower_text for m in WAF_MARKERS)
+
+              blocked = (status in (401, 403, 429, 451)) or waf_hit
+              valid_payload = False
+              detail = ""
+
+              if status == 200 and not waf_hit:
+                  if target["kind"] == "vndirect_json":
+                      try:
+                          payload = json.loads(text)
+                          rows = payload.get("data") or []
+                          valid_payload = len(rows) > 0
+                          if valid_payload:
+                              r0 = rows[0]
+                              detail = (
+                                  f"rows={len(rows)}, code={r0.get('code')}, "
+                                  f"date={r0.get('date')}, close={r0.get('close')}"
+                              )
+                          else:
+                              detail = "JSON 200 nhưng data rỗng"
+                      except Exception as exc:
+                          detail = f"Lỗi parse JSON: {exc}"
+                  elif target["kind"] == "cafef_events_html":
+                      valid_payload = ("divEvents" in text) and ("<li" in lower_text)
+                      detail = f"bytes={len(body_bytes)}, has_li={'<li' in lower_text}"
+                  elif target["kind"] == "cafef_price_json":
+                      try:
+                          payload = json.loads(text)
+                          data_obj = payload.get("Data") or {}
+                          rows = data_obj.get("Data") or []
+                          valid_payload = bool(payload.get("Success")) and len(rows) > 0
+                          detail = (
+                              f"Success={payload.get('Success')}, "
+                              f"rows={len(rows)}"
+                          )
+                      except Exception as exc:
+                          detail = f"Lỗi parse JSON: {exc}"
+              else:
+                  snippet = " ".join(text[:200].split())
+                  detail = f"{err_msg} | waf={waf_hit} | snippet={snippet}"
+
+              ok = (status == 200) and (not blocked) and valid_payload
+              if target["required"] and not ok:
+                  any_required_failed = True
+
+              results.append({
+                  "name": target["name"],
+                  "http_status": status,
+                  "latency_ms": latency_ms,
+                  "bytes": len(body_bytes),
+                  "blocked": blocked,
+                  "valid_payload": valid_payload,
+                  "ok": ok,
+                  "detail": detail,
+              })
+
+          print("=== SMOKE TEST RESULTS (JSON) ===")
+          print(json.dumps(results, ensure_ascii=False, indent=2))
+
+          lines = [
+              "## Smoke Test Kết nối Nguồn Dữ liệu từ GitHub Actions",
+              "",
+              "| Nguồn | HTTP Status | Độ trễ (ms) | Bị chặn / 403 | Payload hợp lệ | Chi tiết |",
+              "|---|---:|---:|---|---|---|",
+          ]
+          for r in results:
+              lines.append(
+                  f"| {r['name']} | {r['http_status']} | {r['latency_ms']} | "
+                  f"{'CÓ' if r['blocked'] else 'KHÔNG'} | "
+                  f"{'OK' if r['valid_payload'] else 'FAIL'} | {r['detail']} |"
+              )
+          summary = "\n".join(lines) + "\n"
+          print("\n" + summary)
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write(summary)
+
+          if any_required_failed:
+              sys.exit(1)
+          PY
